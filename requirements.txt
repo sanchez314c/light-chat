@@ -1,0 +1,60 @@
+# LightCHAT Dependencies
+# Core requirements for running the application
+
+# GUI Framework (usually included with Python)
+# tkinter - included with Python
+customtkinter>=5.2.0
+
+# HTTP requests for API calls
+requests>=2.31.0
+
+# OpenAI API client
+openai>=1.3.0
+
+# Anthropic client (optional — required for Claude models)
+anthropic>=0.18.0
+
+# Groq client (optional — required for Groq models)
+groq>=0.4.0
+
+# Google AI (Gemini, optional)
+google-generativeai>=0.3.0
+
+# Audio support for TTS features
+pygame>=2.5.0
+
+# Image processing for icons and backgrounds
+Pillow>=10.0.0
+
+# Markdown rendering support
+markdown>=3.5.0
+
+# Syntax highlighting for code blocks
+Pygments>=2.16.0
+
+# Token counting utilities
+tiktoken>=0.5.0
+
+# Optional: Voice input (Whisper STT)
+# openai-whisper>=20231117
+# sounddevice>=0.4.6
+# soundfile>=0.12.1
+# numpy>=1.24.0
+
+# Optional: Development and Build Dependencies
+# (Install separately for development)
+
+# For building macOS applications
+# py2app>=0.28.0
+
+# For building Windows executables
+# pyinstaller>=5.13.0
+
+# For code formatting
+# black>=23.0.0
+
+# For type checking
+# mypy>=1.5.0
+
+# For testing
+# pytest>=7.4.0

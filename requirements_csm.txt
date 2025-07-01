@@ -1,0 +1,13 @@
+# CSM-specific dependencies with versions to avoid conflicts
+numpy<1.24.0
+protobuf<3.20
+grpcio<1.48.0
+
+# Audio processing
+librosa==0.10.1
+soundfile==0.12.1
+sounddevice==0.4.6
+
+# ML libraries for CSM
+transformers==4.36.0
+accelerate==0.25.0
