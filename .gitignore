@@ -257,3 +257,5 @@ screenshots/
 
 # macOS icon files
 *.icns
+.env.*
+!.env.example

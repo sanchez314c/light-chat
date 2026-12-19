@@ -1,3 +1,6 @@
+> **IN PROGRESS. USE AT YOUR OWN RISK.**
+> This project is unfinished and changes without notice.
+
 # LightCHAT
 
 **A fast, minimal AI chat desktop app built with Python and CustomTkinter.**
