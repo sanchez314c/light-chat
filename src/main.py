@@ -111,6 +111,11 @@ API_COSTS = {
     
     # xAI Grok
     "grok-beta": {"input": 0.005, "output": 0.015},
+
+    # z.ai GLM Models (Coding Plan — subscription, usage included)
+    "glm-5.3": {"input": 0.0, "output": 0.0},
+    "glm-5.3-flash": {"input": 0.0, "output": 0.0},
+    "glm-5.3-flashx": {"input": 0.0, "output": 0.0},
     
     # Together.ai (meta-llama models)
     "meta-llama/llama-3": {"input": 0.0002, "output": 0.0002},
@@ -131,9 +136,12 @@ except ImportError:
     pass
 
 # Initialize pygame for audio — non-fatal if no audio device available
+# (catch broad: missing mixer submodule raises NotImplementedError, not pygame.error)
 try:
     pygame.mixer.init()
-except pygame.error as _pygame_init_err:
+    MIXER_AVAILABLE = True
+except Exception as _pygame_init_err:
+    MIXER_AVAILABLE = False
     print(f"Warning: pygame audio unavailable ({_pygame_init_err}). TTS playback disabled.")
 
 # --- Configuration and API Key Management ---
@@ -175,12 +183,165 @@ def load_config():
         "font_size": 16,
     }
 
+# z.ai endpoint toggle: "chat" = pay-as-you-go GLM API,
+# "coding" = Coding Plan subscription endpoint. Both are OpenAI-compatible.
+ZAI_ENDPOINTS = {
+    "chat": "https://api.z.ai/api/paas/v4",
+    "coding": "https://api.z.ai/api/coding/paas/v4",
+}
+
+def get_zai_base_url():
+    """Return the active z.ai base URL from config (default: coding)."""
+    try:
+        with open(CONFIG_FILE, 'r') as f:
+            cfg = json.load(f)
+        ep = cfg.get("zai_endpoint", "coding")
+        return ZAI_ENDPOINTS.get(ep, ZAI_ENDPOINTS["coding"])
+    except (OSError, ValueError):
+        return ZAI_ENDPOINTS["coding"]
+
+# --- Advanced generation parameters (parity with Open WebUI v0.12.3 AdvancedParams) ---
+# Each entry: label, type, default, min/max/step for numeric controls, placeholder for text.
+# "null" (None) values are omitted from the API payload, matching Open WebUI behavior.
+ADVANCED_PARAM_DEFS = {
+    "openai": [
+        {"key": "temperature",        "label": "Temperature",       "type": "slider", "min": 0.0, "max": 2.0, "step": 0.05, "default": 0},
+        {"key": "top_p",              "label": "Top P",             "type": "slider", "min": 0.0, "max": 1.0, "step": 0.01, "default": 0},
+        {"key": "top_k",              "label": "Top K",             "type": "slider", "min": 0.0, "max": 100.0, "step": 1.0, "default": 0},
+        {"key": "min_p",              "label": "Min P",             "type": "slider", "min": 0.0, "max": 1.0, "step": 0.01, "default": 0.0},
+        {"key": "max_tokens",         "label": "Max Tokens (0 = API default)", "type": "slider", "min": 0.0, "max": 131072.0, "step": 128.0, "default": 0},
+        {"key": "presence_penalty",   "label": "Presence Penalty",  "type": "slider", "min": -2.0, "max": 2.0, "step": 0.1, "default": 0.0},
+        {"key": "frequency_penalty",  "label": "Frequency Penalty", "type": "slider", "min": -2.0, "max": 2.0, "step": 0.1, "default": 0.0},
+        {"key": "repeat_penalty",     "label": "Repeat Penalty",    "type": "slider", "min": 0.0, "max": 2.0, "step": 0.05, "default": 0},
+        {"key": "seed",               "label": "Seed",              "type": "entry",  "default": "", "placeholder": "Enter Seed"},
+        {"key": "stop",               "label": "Stop Sequence",     "type": "entry",  "default": "", "placeholder": "Enter stop sequence (comma-separated)"},
+        {"key": "reasoning_effort",   "label": "Reasoning Effort",  "type": "entry",  "default": "", "placeholder": "e.g. 'low', 'medium', 'high'"},
+        {"key": "logit_bias",         "label": "Logit Bias",        "type": "entry",  "default": "", "placeholder": "e.g. {\"50256\": -100}"},
+    ],
+    "ollama": [
+        {"key": "temperature",        "label": "Temperature",       "type": "slider", "min": 0.0, "max": 2.0, "step": 0.05, "default": 0},
+        {"key": "top_p",              "label": "Top P",             "type": "slider", "min": 0.0, "max": 1.0, "step": 0.01, "default": 0},
+        {"key": "top_k",              "label": "Top K",             "type": "slider", "min": 0.0, "max": 100.0, "step": 1.0, "default": 0},
+        {"key": "min_p",              "label": "Min P",             "type": "slider", "min": 0.0, "max": 1.0, "step": 0.01, "default": 0.0},
+        {"key": "repeat_penalty",     "label": "Repeat Penalty",    "type": "slider", "min": 0.0, "max": 2.0, "step": 0.05, "default": 0},
+        {"key": "num_ctx",            "label": "Context Length (num_ctx, 0 = model default)", "type": "slider", "min": 0.0, "max": 262144.0, "step": 512.0, "default": 0},
+        {"key": "num_predict",        "label": "Max Tokens (num_predict, 0 = API default)", "type": "slider", "min": 0.0, "max": 32768.0, "step": 128.0, "default": 0},
+        {"key": "repeat_last_n",      "label": "Repeat Last N (0 = default)", "type": "slider", "min": 0.0, "max": 8192.0, "step": 64.0, "default": 0},
+        {"key": "num_keep",           "label": "Keep Alive Tokens (num_keep, 0 = default)", "type": "slider", "min": 0.0, "max": 2048.0, "step": 1.0, "default": 0},
+        {"key": "seed",               "label": "Seed",              "type": "entry",  "default": "", "placeholder": "Enter Seed"},
+        {"key": "stop",               "label": "Stop Sequence",     "type": "entry",  "default": "", "placeholder": "Enter stop sequence (comma-separated)"},
+    ],
+    "universal": [
+        {"key": "temperature",        "label": "Temperature",       "type": "slider", "min": 0.0, "max": 2.0, "step": 0.05, "default": 0},
+        {"key": "top_p",              "label": "Top P",             "type": "slider", "min": 0.0, "max": 1.0, "step": 0.01, "default": 0},
+        {"key": "top_k",              "label": "Top K",             "type": "slider", "min": 0.0, "max": 100.0, "step": 1.0, "default": 0},
+        {"key": "min_p",              "label": "Min P",             "type": "slider", "min": 0.0, "max": 1.0, "step": 0.01, "default": 0.0},
+        {"key": "max_tokens",         "label": "Max Tokens (0 = API default)", "type": "slider", "min": 0.0, "max": 131072.0, "step": 128.0, "default": 0},
+        {"key": "presence_penalty",   "label": "Presence Penalty",  "type": "slider", "min": -2.0, "max": 2.0, "step": 0.1, "default": 0.0},
+        {"key": "frequency_penalty",  "label": "Frequency Penalty", "type": "slider", "min": -2.0, "max": 2.0, "step": 0.1, "default": 0.0},
+        {"key": "repeat_penalty",     "label": "Repeat Penalty",    "type": "slider", "min": 0.0, "max": 2.0, "step": 0.05, "default": 0},
+        {"key": "seed",               "label": "Seed",              "type": "entry",  "default": "", "placeholder": "Enter Seed"},
+        {"key": "stop",               "label": "Stop Sequence",     "type": "entry",  "default": "", "placeholder": "Enter stop sequence (comma-separated)"},
+        {"key": "reasoning_effort",   "label": "Reasoning Effort",  "type": "entry",  "default": "", "placeholder": "e.g. 'low', 'medium', 'high'"},
+    ],
+}
+
+# Provider → which param set applies. z.ai (GLM), OpenAI-compatible providers and
+# OpenRouter share the OpenAI schema; Ollama gets the Ollama options schema.
+PARAM_SCHEMA_FOR_PROVIDER = {
+    "z.ai": "openai",
+    "OpenAI": "openai",
+    "Mistral": "openai",
+    "Perplexity": "openai",
+    "xAI": "openai",
+    "DeepSeek": "openai",
+    "OpenRouter": "openai",
+    "Groq": "openai",
+    "Local (Ollama)": "ollama",
+}
+
+def parse_stop_sequences(raw):
+    """'foo,bar' -> ['foo','bar']; empty -> None."""
+    if not raw or not raw.strip():
+        return None
+    parts = [p.strip() for p in raw.split(",")]
+    return [p for p in parts if p] or None
+
+def parse_logit_bias(raw):
+    """JSON object string -> dict for the API; empty/invalid -> None."""
+    if not raw or not raw.strip():
+        return None
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        print(f"Warning: ignoring invalid logit_bias JSON: {raw!r}")
+        return None
+
+def parse_seed(raw):
+    """Seed string -> int if numeric, else raw (Ollama accepts int); empty -> None."""
+    if raw is None or str(raw).strip() == "":
+        return None
+    s = str(raw).strip()
+    try:
+        return int(s)
+    except ValueError:
+        return None
+
+def parse_reasoning_effort(raw):
+    if not raw or not str(raw).strip():
+        return None
+    return str(raw).strip().lower()
+
+def build_generation_params(get_value, provider_name):
+    """Collect advanced params into an API-ready dict.
+
+    get_value(key) returns the raw UI string/var value for a param key.
+    Returns only non-None values, mapped to each provider's native schema
+    (OpenAI-compatible names, or Ollama options names).
+    """
+    schema = PARAM_SCHEMA_FOR_PROVIDER.get(provider_name, "universal")
+    defs = ADVANCED_PARAM_DEFS[schema]
+    params = {}
+    for d in defs:
+        k = d["key"]
+        raw = get_value(k)
+        if d["type"] == "slider":
+            try:
+                v = float(raw)
+            except (TypeError, ValueError):
+                continue
+            v = int(v) if float(v).is_integer() and d["max"] > 8 else v
+            if v == 0:
+                continue  # 0 = "not set" for every slider — bare payload unless the user sets a value
+            if k == "max_tokens" and schema == "ollama":
+                params["num_predict"] = v
+            else:
+                params[k] = v
+        elif k == "stop":
+            v = parse_stop_sequences(raw)
+            if v:
+                params[k] = v
+        elif k == "logit_bias":
+            v = parse_logit_bias(raw)
+            if v:
+                params[k] = v
+        elif k == "seed":
+            v = parse_seed(raw)
+            if v is not None:
+                params[k] = v
+        elif k == "reasoning_effort":
+            v = parse_reasoning_effort(raw)
+            if v:
+                params[k] = v
+    return params
+
 def save_config(config_data):
     # Strip API keys from config before saving to disk — keys live in env vars or are
     # entered at runtime only. Never persist secrets to the JSON file.
     api_key_fields = [
         "openai_api_key", "anthropic_api_key", "openrouter_api_key",
-        "elevenlabs_api_key", "google_api_key", "groq_api_key",
+        "elevenlabs_api_key", "google_api_key", "groq_api_key", "zai_api_key",
         "together_api_key", "mistral_api_key", "perplexity_api_key",
         "xai_api_key", "deepseek_api_key", "meta_api_key",
     ]
@@ -200,7 +361,8 @@ def ensure_db_directory():
 
 def get_db_connection() -> sqlite3.Connection:
     """Return a SQLite connection with foreign keys and WAL mode enabled."""
-    conn = get_db_connection()
+    ensure_db_directory()
+    conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA journal_mode=WAL")
     return conn
@@ -366,6 +528,7 @@ class OpenAIProvider(APIProvider):
             "perplexity": ["sonar", "sonar-pro", "sonar-reasoning", "sonar-reasoning-pro", "sonar-deep-research", "r1-1776"],
             "x.ai": ["grok-2-1212", "grok-3", "grok-4-0709"],
             "deepseek": ["deepseek-chat", "deepseek-coder"],
+            "z.ai": ["glm-5.3-flash", "glm-5.3-flashx", "glm-5.3"],
             "default": ["gpt-4o", "gpt-4o-mini", "gpt-4-turbo", "gpt-3.5-turbo"]
         }
         for key in defaults:
@@ -416,13 +579,45 @@ class OpenAIProvider(APIProvider):
             supported_params = ["temperature", "max_tokens", "top_p", "stop"]
             clean_kwargs = {k: v for k, v in clean_kwargs.items() if k in supported_params}
         
+        # OpenAI SDK rejects provider-specific extras (top_k, min_p, repeat_penalty, ...)
+        # at the client level; OpenAI-compatible backends (z.ai, vLLM, OpenRouter) accept
+        # them via extra_body. Split accordingly.
+        SDK_KNOWN_PARAMS = {
+            "temperature", "top_p", "frequency_penalty", "presence_penalty",
+            "seed", "stop", "max_tokens", "reasoning_effort", "logit_bias",
+        }
+        core_kwargs = {k: v for k, v in clean_kwargs.items() if k in SDK_KNOWN_PARAMS}
+        extra_body = {k: v for k, v in clean_kwargs.items() if k not in SDK_KNOWN_PARAMS}
+        
         try:
-            stream = client.chat.completions.create(
-                model=model, 
-                messages=processed_messages, 
-                stream=True, 
-                **clean_kwargs
-            )
+            # Try the full parameter set first; if the backend rejects advanced
+            # params (strict OpenAI-compatible servers), retry with the classic
+            # set so the request still goes through.
+            classic_params = {"temperature", "max_tokens", "top_p", "presence_penalty", "frequency_penalty", "stop", "seed"}
+            attempts = [
+                (core_kwargs, extra_body),
+                ({k: v for k, v in core_kwargs.items() if k in classic_params}, {}),
+            ]
+            stream = None
+            last_err = None
+            for attempt_kwargs, attempt_extras in attempts:
+                try:
+                    stream = client.chat.completions.create(
+                        model=model,
+                        messages=processed_messages,
+                        stream=True,
+                        extra_body=attempt_extras or None,
+                        **attempt_kwargs
+                    )
+                    dropped = set(clean_kwargs) - set(attempt_kwargs) - set(attempt_extras)
+                    if dropped:
+                        print(f"Backend rejected advanced params {sorted(dropped)}; retried without them.")
+                    break
+                except openai.BadRequestError as e:
+                    last_err = e
+                    continue
+            if stream is None:
+                raise last_err
             full_response = ""
             for chunk in stream:
                 if chunk.choices[0].delta.content:
@@ -481,11 +676,20 @@ class AnthropicProvider(APIProvider):
             claude_messages = [m for m in messages if m['role'] != "system"]
             
             # Remove unsupported parameters for Anthropic
+            # max_tokens is REQUIRED by the Anthropic API — only this field keeps a
+            # fallback (API constraint, not a harness default).
             clean_kwargs = {
-                "max_tokens": kwargs.get("max_tokens", 4096),
-                "temperature": kwargs.get("temperature", 0.7)
+                "max_tokens": kwargs.get("max_tokens") or 4096,
             }
-            # Anthropic doesn't support presence_penalty, frequency_penalty, or top_p
+            if kwargs.get("temperature") is not None:
+                clean_kwargs["temperature"] = kwargs["temperature"]
+            # Anthropic supports top_p, top_k, and stop_sequences
+            if kwargs.get("top_p") is not None:
+                clean_kwargs["top_p"] = kwargs["top_p"]
+            if kwargs.get("top_k"):
+                clean_kwargs["top_k"] = int(kwargs["top_k"])
+            if kwargs.get("stop"):
+                clean_kwargs["stop_sequences"] = kwargs["stop"]
             
             stream = client.messages.create(
                 model=model,
@@ -554,7 +758,20 @@ class GeminiProvider(APIProvider):
             else:  # user
                 gemini_messages.append({"role": "user", "parts": [msg["content"]]})
         model_obj = genai.GenerativeModel(model)
-        response = model_obj.generate_content(gemini_messages, stream=True, generation_config={"temperature": kwargs.get("temperature", 0.7), "max_output_tokens": kwargs.get("max_tokens", 4096)})
+        gen_config = {}
+        if kwargs.get("temperature") is not None:
+            gen_config["temperature"] = kwargs["temperature"]
+        if kwargs.get("max_tokens"):
+            gen_config["max_output_tokens"] = kwargs["max_tokens"]
+        if kwargs.get("top_p") is not None:
+            gen_config["top_p"] = kwargs["top_p"]
+        if kwargs.get("top_k"):
+            gen_config["top_k"] = int(kwargs["top_k"])
+        if kwargs.get("stop"):
+            gen_config["stop_sequences"] = kwargs["stop"]
+        if kwargs.get("seed") is not None:
+            gen_config["seed"] = kwargs["seed"]
+        response = model_obj.generate_content(gemini_messages, stream=True, generation_config=gen_config)
         full_response = ""
         for chunk in response:
             if chunk.text:
@@ -589,18 +806,23 @@ class GroqProvider(APIProvider):
         try:
             client = Groq(api_key=self.api_key)
             
-            # Groq supports limited parameters
+            # Groq: bare payload — only explicitly set values
             groq_kwargs = {
                 "model": model,
                 "messages": messages,
                 "stream": True,
-                "temperature": kwargs.get("temperature", 0.7),
-                "max_tokens": kwargs.get("max_tokens", 4096)
             }
+            if kwargs.get("temperature") is not None:
+                groq_kwargs["temperature"] = kwargs["temperature"]
+            if kwargs.get("max_tokens"):
+                groq_kwargs["max_tokens"] = kwargs["max_tokens"]
             
             # Add optional parameters only if supported
             if "top_p" in kwargs:
                 groq_kwargs["top_p"] = kwargs["top_p"]
+            for opt in ("stop", "seed", "presence_penalty", "frequency_penalty"):
+                if kwargs.get(opt) is not None:
+                    groq_kwargs[opt] = kwargs[opt]
             
             stream = client.chat.completions.create(**groq_kwargs)
             full_response = ""
@@ -639,14 +861,22 @@ class LocalProvider(APIProvider):
         for msg in messages:
             prompt += f"{msg['role'].capitalize()}: {msg['content']}\n\n"
         prompt += "Assistant: "
+        options = {}
+        if kwargs.get("temperature") is not None:
+            options["temperature"] = kwargs["temperature"]
+        _np = kwargs.get("num_predict") or kwargs.get("max_tokens")
+        if _np:
+            options["num_predict"] = _np
+        # Pass through Ollama options when provided (Open WebUI-style advanced params)
+        for opt in ("top_k", "top_p", "min_p", "repeat_penalty", "repeat_last_n",
+                    "num_ctx", "num_keep", "seed", "stop"):
+            if kwargs.get(opt) is not None:
+                options[opt] = kwargs[opt]
         data = {
             "model": model,
             "prompt": prompt,
             "stream": True,
-            "options": {
-                "temperature": kwargs.get("temperature", 0.7),
-                "num_predict": kwargs.get("max_tokens", 4096),
-            },
+            "options": options,
         }
         try:
             response = requests.post(
@@ -737,14 +967,16 @@ class MetaAIProvider(APIProvider):
         try:
             client = openai.OpenAI(api_key=self.api_key, base_url=self.base_url)
             
-            # Filter kwargs for Together.ai compatibility
+            # Filter kwargs for Together.ai compatibility (bare payload)
             together_kwargs = {
                 "model": model,
                 "messages": messages,
                 "stream": True,
-                "temperature": kwargs.get("temperature", 0.7),
-                "max_tokens": kwargs.get("max_tokens", 4096)
             }
+            if kwargs.get("temperature") is not None:
+                together_kwargs["temperature"] = kwargs["temperature"]
+            if kwargs.get("max_tokens"):
+                together_kwargs["max_tokens"] = kwargs["max_tokens"]
             
             if "top_p" in kwargs:
                 together_kwargs["top_p"] = kwargs["top_p"]
@@ -773,6 +1005,8 @@ PROVIDER_CLASSES = {
     "Perplexity": OpenAIProvider,   # Will be handled specially
     "xAI": OpenAIProvider,          # Will be handled specially
     "DeepSeek": OpenAIProvider,     # Will be handled specially
+    "z.ai": OpenAIProvider,         # Will be handled specially (base_url in get_provider_instance)
+    "vLLM (local)": OpenAIProvider, # Local vLLM server on 127.0.0.1:8080 (base_url in get_provider_instance)
     # "Meta AI": MetaAIProvider,      # Commented out - not working
 }
 
@@ -791,7 +1025,10 @@ class LightChat(ctk.CTk):
         
         # Initialize variables
         self.setup_variables()
-        
+
+        # Initialize database schema before any UI loads data from it
+        init_database()
+
         # Create UI
         self.create_menu()
         self.create_ui()
@@ -861,14 +1098,52 @@ class LightChat(ctk.CTk):
         self.selected_model = tk.StringVar(value="gpt-4o")
         
         # Provider selection
-        self.provider_var = tk.StringVar(value=self.config.get("provider", "OpenAI"))
+        self.provider_var = tk.StringVar(value=self.config.get("provider", "z.ai"))
         
-        # Chat settings
-        self.temperature = tk.DoubleVar(value=0.7)
-        self.max_tokens = tk.IntVar(value=2048)
+        # Chat settings (0 = not set — bare payload unless the user sets a value)
+        self.temperature = tk.DoubleVar(value=0)
+        self.max_tokens = tk.IntVar(value=0)
         self.presence_penalty = tk.DoubleVar(value=0.0)
         self.frequency_penalty = tk.DoubleVar(value=0.0)
-        self.top_p = tk.DoubleVar(value=1.0)
+        self.top_p = tk.DoubleVar(value=0)
+        
+        # Advanced generation parameters (Open WebUI-style Advanced Params).
+        # Values live in self.advanced_params[key]; the legacy vars above stay
+        # wired to the same keys so existing sliders and code keep working.
+        self.advanced_params = {}
+        saved_params = self.config.get("advanced_params", {})
+        if self.config.get("advanced_params_version") != 2:
+            # One-time migration: values saved by builds that injected harness
+            # defaults (0.7/1.0/2048) are stale, not user-set — start bare.
+            saved_params = {}
+        self._param_schema = PARAM_SCHEMA_FOR_PROVIDER.get(self.provider_var.get(), "universal")
+        _legacy_map = {
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "max_tokens": self.max_tokens,
+            "presence_penalty": self.presence_penalty,
+            "frequency_penalty": self.frequency_penalty,
+        }
+        for _d in ADVANCED_PARAM_DEFS[self._param_schema]:
+            _k = _d["key"]
+            if _k in _legacy_map:
+                self.advanced_params[_k] = _legacy_map[_k]
+                continue
+            _val = saved_params.get(self._param_schema, {}).get(_k, saved_params.get(_k, _d["default"]))
+            if _d["type"] == "slider":
+                self.advanced_params[_k] = tk.DoubleVar(value=float(_val))
+            else:
+                self.advanced_params[_k] = tk.StringVar(value="" if _val is None else str(_val))
+        for _k, _var in _legacy_map.items():
+            _val = saved_params.get(self._param_schema, {}).get(_k, saved_params.get(_k))
+            if _val is not None:
+                try:
+                    if isinstance(_var, tk.IntVar):
+                        _var.set(int(float(_val)))
+                    else:
+                        _var.set(float(_val))
+                except (ValueError, tk.TclError, TypeError):
+                    pass
         
         # UI settings
         self.settings_visible = tk.BooleanVar(value=True)
@@ -922,6 +1197,7 @@ class LightChat(ctk.CTk):
             "elevenlabs": os.getenv("ELEVENLABS_API_KEY", self.config.get("elevenlabs_api_key", "")),
             "google": os.getenv("GEMINI_API_KEY", os.getenv("GOOGLE_API_KEY", self.config.get("google_api_key", ""))),
             "groq": os.getenv("GROQ_API_KEY", self.config.get("groq_api_key", "")),
+            "zai": os.getenv("ZAI_API_KEY", self.config.get("zai_api_key", "")),
             "together": os.getenv("TOGETHER_API_KEY", self.config.get("together_api_key", "")),
             "mistral": os.getenv("MISTRAL_API_KEY", self.config.get("mistral_api_key", "")),
             "perplexity": os.getenv("PERPLEXITY_API_KEY", self.config.get("perplexity_api_key", "")),
@@ -932,6 +1208,13 @@ class LightChat(ctk.CTk):
         
         # Local settings
         self.local_base_url = tk.StringVar(value=self.config.get("local_base_url", "http://localhost:11434"))
+        
+        # z.ai endpoint: "chat" (pay-as-you-go GLM API) or "coding" (Coding Plan)
+        self.zai_endpoint_var = tk.StringVar(value=self.config.get("zai_endpoint", "coding"))
+        
+        # Default model: GLM on the Coding Plan (subscription-included)
+        default_model = self.config.get("model") or "glm-5.3-flash"
+        self.selected_model = tk.StringVar(value=default_model)
     
     def create_menu(self):
         """Create application menu bar"""
@@ -1383,7 +1666,7 @@ class LightChat(ctk.CTk):
         # Provider
         ctk.CTkLabel(parent, text="Provider:").pack(anchor="w", pady=(5, 0))
         
-        providers = ["Anthropic", "DeepSeek", "Google Gemini", "Groq", "Local (Ollama)", "Mistral", "OpenAI", "OpenRouter", "Perplexity", "xAI"]
+        providers = ["z.ai", "Anthropic", "DeepSeek", "Google Gemini", "Groq", "Local (Ollama)", "vLLM (local)", "Mistral", "OpenAI", "OpenRouter", "Perplexity", "xAI"]
         
         self.provider_menu = ctk.CTkComboBox(
             parent,
@@ -1427,6 +1710,30 @@ class LightChat(ctk.CTk):
         
         # Hide by default
         self.local_settings_frame.pack_forget()
+        
+        # z.ai endpoint selector (chat GLM API vs Coding Plan)
+        self.zai_endpoint_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        
+        ctk.CTkLabel(self.zai_endpoint_frame, text="z.ai Endpoint:").pack(anchor="w")
+        self.zai_endpoint_menu = ctk.CTkComboBox(
+            self.zai_endpoint_frame,
+            values=["coding", "chat"],
+            variable=self.zai_endpoint_var,
+            corner_radius=10,
+            command=lambda v: self.load_models()
+        )
+        self.zai_endpoint_menu.pack(fill="x", pady=5)
+        
+        ctk.CTkLabel(
+            self.zai_endpoint_frame,
+            text="coding = Coding Plan (subscription) · chat = pay-as-you-go GLM API",
+            font=ctk.CTkFont(size=11),
+            justify="left"
+        ).pack(anchor="w")
+        
+        # Shown only when provider == z.ai (initial state set in on_provider_change)
+        if self.provider_var.get() == "z.ai":
+            self.zai_endpoint_frame.pack(fill="x", pady=10)
     
     def create_parameters_settings(self, parent):
         """Create parameters settings tab"""
@@ -1485,6 +1792,24 @@ class LightChat(ctk.CTk):
         # Penalties
         self.create_slider(parent, "Presence Penalty:", self.presence_penalty, -2, 2, 0.1)
         self.create_slider(parent, "Frequency Penalty:", self.frequency_penalty, -2, 2, 0.1)
+        
+        # Advanced parameters (Open WebUI-style, schema follows selected provider)
+        ctk.CTkLabel(
+            parent,
+            text="Advanced Parameters",
+            font=ctk.CTkFont(size=FONT_SIZES["large"], weight="bold")
+        ).pack(anchor="w", pady=(24, 0))
+        
+        ctk.CTkLabel(
+            parent,
+            text=f"Schema: {getattr(self, '_param_schema', 'universal')} · follows the selected provider · empty fields are not sent",
+            font=ctk.CTkFont(size=11),
+            justify="left"
+        ).pack(anchor="w", pady=(0, 4))
+        
+        self.advanced_params_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        self.advanced_params_frame.pack(fill="x", pady=5)
+        self._populate_advanced_params(self.advanced_params_frame)
         
         # Stream responses toggle
         stream_frame = ctk.CTkFrame(parent, fg_color="transparent")
@@ -2003,6 +2328,70 @@ class LightChat(ctk.CTk):
         """Handle conversation selection"""
         self.load_conversation(conv_id)
     
+    def _refresh_advanced_params(self):
+        """Swap advanced param vars when the provider schema changes, preserving shared values."""
+        new_schema = PARAM_SCHEMA_FOR_PROVIDER.get(self.provider_var.get(), "universal")
+        if new_schema == getattr(self, "_param_schema", None):
+            return
+        old_vals = {}
+        for k, v in self.advanced_params.items():
+            try:
+                old_vals[k] = v.get()
+            except Exception:
+                pass
+        self._param_schema = new_schema
+        self.advanced_params = {}
+        for d in ADVANCED_PARAM_DEFS[new_schema]:
+            k = d["key"]
+            val = old_vals.get(k, d["default"])
+            if d["type"] == "slider":
+                try:
+                    var = tk.DoubleVar(value=float(val))
+                except (TypeError, ValueError):
+                    var = tk.DoubleVar(value=float(d["default"]))
+            else:
+                var = tk.StringVar(value="" if val is None else str(val))
+            self.advanced_params[k] = var
+        # Rebuild the Advanced tab UI if the settings dialog is open
+        try:
+            frame = getattr(self, "advanced_params_frame", None)
+            if frame is not None and frame.winfo_exists():
+                for w in frame.winfo_children():
+                    w.destroy()
+                self._populate_advanced_params(frame)
+        except tk.TclError:
+            pass
+
+    def _populate_advanced_params(self, parent):
+        """Render advanced parameter controls for the active schema."""
+        schema = getattr(self, "_param_schema", "universal")
+        for d in ADVANCED_PARAM_DEFS[schema]:
+            k = d["key"]
+            var = self.advanced_params.get(k)
+            if var is None:
+                continue
+            if d["type"] == "slider":
+                frame = ctk.CTkFrame(parent, fg_color="transparent")
+                frame.pack(fill="x", pady=(8, 0))
+                ctk.CTkLabel(frame, text=d["label"]).pack(anchor="w")
+                row = ctk.CTkFrame(frame, fg_color="transparent")
+                row.pack(fill="x")
+                steps = max(1, int(round((d["max"] - d["min"]) / d["step"])))
+                slider = ctk.CTkSlider(
+                    row, from_=d["min"], to=d["max"],
+                    number_of_steps=steps, variable=var
+                )
+                slider.pack(side="left", fill="x", expand=True, padx=(0, 8))
+                vlabel = ctk.CTkLabel(row, text=f"{float(var.get()):g}", width=72)
+                vlabel.pack(side="right")
+                slider.configure(command=lambda v, lb=vlabel: lb.configure(text=f"{float(v):g}"))
+            else:
+                ctk.CTkLabel(parent, text=d["label"]).pack(anchor="w", pady=(10, 0))
+                ctk.CTkEntry(
+                    parent, textvariable=var,
+                    placeholder_text=d.get("placeholder", "")
+                ).pack(fill="x", pady=2)
+
     def on_provider_change(self):
         """Handle provider change"""
         provider = self.provider_var.get()
@@ -2012,6 +2401,16 @@ class LightChat(ctk.CTk):
             self.local_settings_frame.pack(fill="x", pady=10)
         else:
             self.local_settings_frame.pack_forget()
+        
+        # Show/hide z.ai endpoint selector (chat API vs Coding Plan)
+        if hasattr(self, "zai_endpoint_frame"):
+            if provider == "z.ai":
+                self.zai_endpoint_frame.pack(fill="x", pady=10)
+            else:
+                self.zai_endpoint_frame.pack_forget()
+        
+        # Swap advanced parameter set if this provider uses a different schema
+        self._refresh_advanced_params()
         
         self.load_models()
     
@@ -2398,6 +2797,11 @@ class LightChat(ctk.CTk):
                 cursor = conn.cursor()
                 cursor.execute("UPDATE conversations SET llm_model = ? WHERE id = ?",
                              (model, self.current_conversation_id))
+                # Persist system-prompt edits so the persona survives restarts and
+                # conversation switches (previously the box content was lost, and
+                # users re-pasting it into the chat input sent it as a user message).
+                cursor.execute("UPDATE conversations SET system_prompt = ? WHERE id = ?",
+                             (system_prompt, self.current_conversation_id))
                 conn.commit()
                 conn.close()
             
@@ -2431,6 +2835,7 @@ class LightChat(ctk.CTk):
                 "Anthropic": "anthropic",
                 "Google Gemini": "google",
                 "Groq": "groq",
+                "z.ai": "zai",
                 "OpenRouter": "openrouter",
                 # "Together.ai": "together",  # Commented out
                 "Mistral": "mistral",
@@ -2438,12 +2843,13 @@ class LightChat(ctk.CTk):
                 "xAI": "xai",
                 "DeepSeek": "deepseek",
                 # "Meta AI": "meta",  # Commented out
-                "Local (Ollama)": None
+                "Local (Ollama)": None,
+                "vLLM (local)": None
             }
-            
+
             api_key = self.api_keys.get(api_key_mapping.get(provider)) if provider != "Local (Ollama)" else None
-            
-            if provider != "Local (Ollama)" and not api_key:
+
+            if provider not in ("Local (Ollama)", "vLLM (local)") and not api_key:
                 raise Exception(f"{provider} API key not configured")
             
             # Check rate limit
@@ -2466,14 +2872,22 @@ class LightChat(ctk.CTk):
                 else:
                     full_response = content
             
-            # Generate response
-            kwargs = {
-                "temperature": self.temperature.get(),
-                "max_tokens": self.max_tokens.get(),
-                "top_p": self.top_p.get(),
-                "presence_penalty": self.presence_penalty.get(),
-                "frequency_penalty": self.frequency_penalty.get(),
-            }
+            # Generate response — bare-payload philosophy: send ONLY explicitly set values.
+            # No harness defaults; unset = provider/model default, exactly like raw API calls.
+            legacy_kwargs = {}
+            for _lk, _lv in (("temperature", self.temperature.get()),
+                             ("max_tokens", self.max_tokens.get()),
+                             ("top_p", self.top_p.get()),
+                             ("presence_penalty", self.presence_penalty.get()),
+                             ("frequency_penalty", self.frequency_penalty.get())):
+                if _lv and _lv > 0:
+                    legacy_kwargs[_lk] = _lv
+            advanced = build_generation_params(
+                lambda key: self.advanced_params[key].get() if key in self.advanced_params else None,
+                provider
+            )
+            kwargs = {**legacy_kwargs, **advanced}
+            kwargs = {k: v for k, v in kwargs.items() if v is not None}
             
             if self.stream_responses.get():
                 provider_instance.stream_generate(messages, model, stream_callback, **kwargs)
@@ -3623,6 +4037,7 @@ class LightChat(ctk.CTk):
             ("Anthropic", "anthropic", "Required for Claude models", "https://console.anthropic.com/"),
             ("Google", "google", "Required for Gemini models", "https://makersuite.google.com/app/apikey"),
             ("Groq", "groq", "Required for Groq models", "https://console.groq.com/keys"),
+            ("z.ai", "zai", "Required for GLM models", "https://z.ai/manage-apikey/apikey-list"),
             ("OpenRouter", "openrouter", "Access to multiple models", "https://openrouter.ai/keys"),
             ("Together.ai", "together", "Required for Together models", "https://api.together.xyz/settings/api-keys"),
             ("Mistral", "mistral", "Required for Mistral models", "https://console.mistral.ai/api-keys"),
@@ -4265,6 +4680,9 @@ The first time you use voice input, the model will be downloaded.""")
     
     def _play_openai_tts(self, text):
         """Play TTS using OpenAI"""
+        if not MIXER_AVAILABLE:
+            self.update_status("Audio playback unavailable (pygame.mixer missing)")
+            return
         client = openai.OpenAI(api_key=self.api_keys["openai"])
 
         response = client.audio.speech.create(
@@ -4292,6 +4710,9 @@ The first time you use voice input, the model will be downloaded.""")
     
     def _play_elevenlabs_tts(self, text):
         """Play TTS using ElevenLabs"""
+        if not MIXER_AVAILABLE:
+            self.update_status("Audio playback unavailable (pygame.mixer missing)")
+            return
         voice_id = self.elevenlabs_voice.get()
         if not voice_id:
             self.after(0, lambda: self.update_status("No ElevenLabs voice selected"))
@@ -4720,11 +5141,16 @@ The first time you use voice input, the model will be downloaded.""")
         """Unified provider initialization"""
         base_urls = {
             # "Together.ai": "https://api.together.xyz",  # Commented out
+            "z.ai": get_zai_base_url(),
             "Mistral": "https://api.mistral.ai/v1",
             "Perplexity": "https://api.perplexity.ai",
             "xAI": "https://api.x.ai/v1",
             "DeepSeek": "https://api.deepseek.com/v1"
         }
+
+        if provider_name == "vLLM (local)":
+            # Local vLLM server (OpenAI-compatible, no auth on 127.0.0.1)
+            return OpenAIProvider(api_key or "local", "http://127.0.0.1:8080/v1")
         
         if provider_name == "Local (Ollama)":
             return LocalProvider(base_url=self.local_base_url.get())
@@ -4754,6 +5180,7 @@ The first time you use voice input, the model will be downloaded.""")
                 "Anthropic": "anthropic",
                 "Google Gemini": "google",
                 "Groq": "groq",
+                "z.ai": "zai",
                 "OpenRouter": "openrouter",
                 # "Together.ai": "together",  # Commented out
                 "Mistral": "mistral",
@@ -4761,11 +5188,12 @@ The first time you use voice input, the model will be downloaded.""")
                 "xAI": "xai",
                 "DeepSeek": "deepseek",
                 # "Meta AI": "meta",  # Commented out
-                "Local (Ollama)": None
+                "Local (Ollama)": None,
+                "vLLM (local)": None
             }
-            
+
             api_key = self.api_keys.get(api_key_mapping.get(provider)) if provider != "Local (Ollama)" else None
-            
+
             # Get provider instance
             provider_instance = self.get_provider_instance(provider, api_key)
             
@@ -5102,7 +5530,7 @@ Features:
         ctk.CTkLabel(scroll_frame, text="Context Limit:", font=ctk.CTkFont(weight="bold")).pack(anchor="w", pady=(20, 0))
         
         context_values = ["Last 10 Messages", "Last 50 Messages", "Last 100 Messages", "All Messages"]
-        self.context_limit = tk.StringVar(value=self.config.get("context_limit", "Last 50 Messages"))
+        self.context_limit = tk.StringVar(value=self.config.get("context_limit", "All Messages"))
         context_menu = ctk.CTkComboBox(
             scroll_frame,
             values=context_values,
@@ -5921,6 +6349,8 @@ Features:
         
         # Save ALL configuration settings
         self.config["provider"] = self.provider_var.get()
+        self.config["model"] = self.selected_model.get()
+        self.config["zai_endpoint"] = self.zai_endpoint_var.get()
         self.config["auto_play_tts"] = self.auto_play_tts.get()
         self.config["show_token_usage"] = self.show_token_usage.get()
         self.config["enable_markdown"] = self.markdown_enabled.get()
@@ -5942,6 +6372,21 @@ Features:
         self.config["sort_by"] = self.sort_by.get()
         self.config["sort_order"] = self.sort_order.get()
         self.config["local_base_url"] = self.local_base_url.get()
+        
+        # Persist advanced generation parameters per schema
+        try:
+            saved_advanced = self.config.get("advanced_params", {}) if isinstance(self.config.get("advanced_params", {}), dict) else {}
+            schema_dump = {}
+            for k, var in self.advanced_params.items():
+                try:
+                    schema_dump[k] = var.get()
+                except Exception:
+                    pass
+            saved_advanced[getattr(self, "_param_schema", "universal")] = schema_dump
+            self.config["advanced_params"] = saved_advanced
+            self.config["advanced_params_version"] = 2
+        except Exception as e:
+            print(f"Warning: could not persist advanced params: {e}")
         self.config["font_size"] = self.font_size_var.get()
         self.config["theme"] = self.theme_var.get()
         self.config["show_timestamps"] = self.show_timestamps.get()
